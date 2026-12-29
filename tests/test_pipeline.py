@@ -21,7 +21,6 @@ from pipeline.tex import (
     strip_comments,
     remove_draft_annotations,
     remove_comment_environments,
-    ensure_pdfoutput,
     remove_draft_packages,
 )
 from pipeline.deps import find_used_images, find_used_style_files, find_used_bib_files
@@ -93,6 +92,28 @@ class TestStripComments:
         result = strip_comments("a\n% c1\n% c2\nb")
         assert "\n\n" not in result
 
+    def test_keeps_trailing_percent_that_suppresses_line_break(self):
+        src = "\\newcommand{\\x}{%\n  a%\n}\n"
+        assert strip_comments(src) == src
+
+    def test_comment_after_text_keeps_bare_percent(self):
+        assert strip_comments("\\newcommand{\\x}{% body follows\n  a\n}") == "\\newcommand{\\x}{%\n  a\n}"
+
+    def test_comment_after_space_keeps_line_break(self):
+        assert strip_comments("a % c\nb") == "a \nb"
+
+    def test_comment_before_blank_line_keeps_paragraph_break(self):
+        assert strip_comments("First. % note\n\nSecond.\n") == "First. \n\nSecond.\n"
+
+    def test_trailing_percent_after_verb(self):
+        assert strip_comments("\\verb|x|% c\ny") == "\\verb|x|%\ny"
+
+    def test_trailing_percent_keeps_crlf(self):
+        assert strip_comments("a% c\r\nb") == "a%\r\nb"
+
+    def test_comment_on_last_line_without_newline(self):
+        assert strip_comments("a% c") == "a%"
+
 
 class TestRemoveDraftAnnotations:
     def test_removes_todo(self):
@@ -148,44 +169,6 @@ class TestRemoveCommentEnvironments:
         result = remove_comment_environments(src)
         assert "hidden" not in result
         assert "before" in result and "after" in result
-
-
-class TestEnsurePdfoutput:
-    def test_injects_when_missing(self):
-        src = "\\documentclass{article}"
-        result = ensure_pdfoutput(src)
-        assert result.startswith("\\pdfoutput=1")
-
-    def test_no_duplicate_when_present(self):
-        src = "\\pdfoutput=1\n\\documentclass{article}"
-        result = ensure_pdfoutput(src)
-        assert result.count("\\pdfoutput=1") == 1
-
-    def test_normalizes_pdfoutput_zero(self):
-        src = "\\pdfoutput=0\n\\documentclass{article}"
-        result = ensure_pdfoutput(src)
-        assert "\\pdfoutput=0" not in result
-        assert result.count("\\pdfoutput=1") == 1
-        assert result.startswith("\\pdfoutput=1")
-
-    def test_normalizes_pdfoutput_with_spaces(self):
-        src = "\\pdfoutput = 0\n\\documentclass{article}"
-        result = ensure_pdfoutput(src)
-        assert "\\pdfoutput = 0" not in result
-        assert result.count("\\pdfoutput=1") == 1
-
-    def test_strips_late_pdfoutput_override(self):
-        # User had \pdfoutput=0 mid-file; result should not contain any =0 declaration.
-        src = "\\documentclass{article}\n\\pdfoutput=0\n\\begin{document}hi\\end{document}"
-        result = ensure_pdfoutput(src)
-        assert "\\pdfoutput=0" not in result
-        assert result.startswith("\\pdfoutput=1")
-
-    def test_normalizes_pdfoutput_two(self):
-        src = "\\pdfoutput=2\n\\documentclass{article}"
-        result = ensure_pdfoutput(src)
-        assert "\\pdfoutput=2" not in result
-        assert result.startswith("\\pdfoutput=1")
 
 
 class TestRemoveDraftPackages:
@@ -777,8 +760,7 @@ class TestFullPipeline:
         names = self._run(files)
         assert "sub/00README" not in names
 
-    def test_pdfoutput_zero_normalized_in_output(self):
-        # End-to-end: a user-supplied \pdfoutput=0 must become =1 in the converted main.tex.
+    def test_pdfoutput_left_as_written(self):
         import tempfile
         from converter import convert
 
@@ -794,8 +776,8 @@ class TestFullPipeline:
             converted = zf.read("main.tex").decode("utf-8")
         inp.unlink()
         out.unlink()
-        assert "\\pdfoutput=0" not in converted
-        assert "\\pdfoutput=1" in converted
+        assert converted.count("\\pdfoutput") == 1
+        assert "\\pdfoutput=0" in converted
 
 
 class TestPreflightChecks:
@@ -939,7 +921,7 @@ class TestPreflightChecks:
             r"\begin{document}hi\printglossaries\end{document}",
         }
         issues, _ = self._run(files)
-        assert any("\\printglossary" in w and ".gls" in w for w in issues.warnings)
+        assert any("\\printglossaries used" in w and ".gls" in w for w in issues.warnings)
 
     def test_printnomenclature_without_nls_warns(self):
         files = {
@@ -1072,14 +1054,14 @@ class TestPreflightChecks:
         issues, _ = self._run(files)
         assert not any("minted" in e for e in issues.errors)
 
-    def test_biblatex_without_bbl_warns(self):
+    def test_biblatex_with_bib_without_bbl_does_not_warn(self):
         files = {
             "main.tex": r"\documentclass{article}\usepackage{biblatex}\addbibresource{refs.bib}"
             r"\begin{document}hi\end{document}",
             "refs.bib": "@misc{x, title={t}}",
         }
         issues, _ = self._run(files)
-        assert any("biblatex" in w and ".bbl" in w for w in issues.warnings)
+        assert not any("biblatex" in w and ".bbl" in w for w in issues.warnings)
 
     def test_biblatex_with_bbl_does_not_warn(self):
         files = {
@@ -2046,6 +2028,148 @@ class TestJsonOutput:
         assert payload["version"]  # non-empty
         assert payload["main_tex"]  # demo project has a known main.tex
         assert payload["main_tex"].endswith(".tex")
+
+
+# ── CLI input / output path handling ──────────────────────────────────────────
+
+
+def _minimal_zip(path: Path, body: str = "x") -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("main.tex", rf"\documentclass{{article}}\begin{{document}}{body}\end{{document}}")
+    return path
+
+
+def _assert_clean_failure(result: subprocess.CompletedProcess, snippet: str) -> None:
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, combined
+    assert snippet in combined, combined
+    assert "Traceback" not in combined, combined
+
+
+class TestCliPathHandling:
+    def test_output_without_zip_suffix_gets_it_appended(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        result = _run_converter("paper.zip", "out.v2", cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert zipfile.is_zipfile(tmp_path / "out.v2.zip")
+        assert not (tmp_path / "out.v2").exists()
+        assert "out.v2.zip" in result.stdout
+
+    def test_uppercase_zip_suffix_is_kept(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        result = _run_converter("paper.zip", "OUT.ZIP", cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["OUT.ZIP", "paper.zip"]
+
+    def test_json_reports_appended_output_path(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        result = _run_converter("paper.zip", "out", "--json", cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["output"] == "out.zip"
+
+    def test_dry_run_reports_appended_path_and_writes_nothing(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        result = _run_converter("paper.zip", "out", "--dry-run", cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert "Would have created: out.zip" in result.stdout
+        assert [p.name for p in tmp_path.iterdir()] == ["paper.zip"]
+
+    def test_output_directory_receives_default_named_zip(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        (tmp_path / "out").mkdir()
+        result = _run_converter("paper.zip", "out", cwd=tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert zipfile.is_zipfile(tmp_path / "out" / "paper_arxiv.zip")
+        assert not (tmp_path / "out.zip").exists()
+
+    def test_output_directory_with_directory_input(self, tmp_path):
+        (tmp_path / "paper").mkdir()
+        (tmp_path / "paper" / "main.tex").write_text(r"\documentclass{article}\begin{document}x\end{document}")
+        (tmp_path / "out").mkdir()
+        result = _run_converter("paper", "out/", cwd=tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert zipfile.is_zipfile(tmp_path / "out" / "paper_arxiv.zip")
+
+    def test_missing_output_parent_is_a_clean_error(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        result = _run_converter("paper.zip", "nodir/out.zip", cwd=tmp_path)
+        _assert_clean_failure(result, "output directory nodir does not exist")
+
+    def test_missing_output_directory_with_trailing_slash_is_an_error(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        result = _run_converter("paper.zip", "nodir/", cwd=tmp_path)
+        _assert_clean_failure(result, "output directory nodir does not exist")
+        assert not (tmp_path / "nodir.zip").exists()
+
+    def test_missing_output_parent_fails_under_dry_run(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        result = _run_converter("paper.zip", "nodir/out.zip", "--dry-run", cwd=tmp_path)
+        _assert_clean_failure(result, "does not exist")
+
+    def test_output_same_as_input_is_refused(self, tmp_path):
+        src = _minimal_zip(tmp_path / "paper.zip")
+        before = src.read_bytes()
+        result = _run_converter("paper.zip", "paper.zip", cwd=tmp_path)
+        _assert_clean_failure(result, "would overwrite the input")
+        assert src.read_bytes() == before
+
+    def test_output_same_as_input_by_another_spelling_is_refused(self, tmp_path):
+        src = _minimal_zip(tmp_path / "paper.zip")
+        before = src.read_bytes()
+        (tmp_path / "sub").mkdir()
+        result = _run_converter("paper.zip", str(tmp_path / "sub" / ".." / "paper"), cwd=tmp_path)
+        _assert_clean_failure(result, "would overwrite the input")
+        assert src.read_bytes() == before
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlink creation needs privileges on Windows")
+    def test_output_symlinked_to_input_is_refused(self, tmp_path):
+        src = _minimal_zip(tmp_path / "paper.zip")
+        before = src.read_bytes()
+        (tmp_path / "alias.zip").symlink_to(src)
+        result = _run_converter("paper.zip", "alias.zip", cwd=tmp_path)
+        _assert_clean_failure(result, "would overwrite the input")
+        assert src.read_bytes() == before
+
+    def test_extensionless_zip_input_gets_zip_suffixed_default_output(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.v2")
+        result = _run_converter("paper.v2", cwd=tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert zipfile.is_zipfile(tmp_path / "paper.v2_arxiv.zip")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["paper.v2", "paper.v2_arxiv.zip"]
+
+    def test_missing_input_falls_back_to_zip_suffix(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip")
+        result = _run_converter("paper", cwd=tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert zipfile.is_zipfile(tmp_path / "paper_arxiv.zip")
+        assert "using paper.zip" in result.stdout
+
+    def test_directory_wins_over_zip_fallback(self, tmp_path):
+        _minimal_zip(tmp_path / "paper.zip", body="FROMZIP")
+        (tmp_path / "paper").mkdir()
+        (tmp_path / "paper" / "main.tex").write_text(r"\documentclass{article}\begin{document}FROMDIR\end{document}")
+        result = _run_converter("paper", cwd=tmp_path)
+        assert result.returncode == 0, result.stdout + result.stderr
+        with zipfile.ZipFile(tmp_path / "paper_arxiv.zip") as zf:
+            assert "FROMDIR" in zf.read("main.tex").decode()
+
+    def test_missing_input_without_fallback_reports_not_found(self, tmp_path):
+        result = _run_converter("paper", cwd=tmp_path)
+        _assert_clean_failure(result, "paper not found")
+
+    def test_non_zip_file_input_is_a_clean_error(self, tmp_path):
+        (tmp_path / "notes.txt").write_text("hi")
+        result = _run_converter("notes.txt", cwd=tmp_path)
+        _assert_clean_failure(result, "notes.txt is not a zip archive")
+
+    def test_dot_directory_input_names_output_after_directory(self, tmp_path):
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        (proj / "main.tex").write_text(r"\documentclass{article}\begin{document}x\end{document}")
+        result = _run_converter(".", cwd=proj)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert zipfile.is_zipfile(proj / "proj_arxiv.zip")
+        assert not (proj / "_arxiv.zip").exists()
 
 
 # ── --flatten flag ────────────────────────────────────────────────────────────
@@ -3039,8 +3163,7 @@ class TestPreflightV3:
         issues = self._run(files, tmp_path)
         assert not any("refs.bib" in e for e in issues.errors)
 
-    def test_biblatex_missing_bib_not_error(self, tmp_path):
-        """biblatex projects use the biblatex-specific check, not this one."""
+    def test_biblatex_missing_bib_is_error(self, tmp_path):
         files = {
             "main.tex": (
                 r"\documentclass{article}"
@@ -3050,8 +3173,7 @@ class TestPreflightV3:
             ),
         }
         issues = self._run(files, tmp_path)
-        # Should get the biblatex warning, not the "block" error
-        assert not any("block" in e for e in issues.errors)
+        assert any("block" in e for e in issues.errors)
 
     # ── Shipped psfig.sty ──
 
@@ -3265,23 +3387,6 @@ class TestPreflightV3:
         issues = self._run(files, tmp_path)
         assert any(".eps image found" in w for w in issues.warnings)
 
-    # ── Softened biblatex message ──
-
-    def test_biblatex_message_mentions_native_biber(self, tmp_path):
-        """biblatex warning should mention arXiv can run Biber natively."""
-        files = {
-            "main.tex": (
-                r"\documentclass{article}"
-                r"\usepackage{biblatex}\addbibresource{refs.bib}"
-                r"\begin{document}\printbibliography\end{document}"
-            ),
-            "refs.bib": "@article{foo, title={Foo}}",
-        }
-        issues = self._run(files, tmp_path)
-        bib_warns = [w for w in issues.warnings if "biblatex" in w]
-        assert bib_warns
-        assert "natively" in bib_warns[0]
-
 
 class TestUsesBiblatex:
     def test_detects_usepackage_with_options(self):
@@ -3442,10 +3547,165 @@ class TestBiblatexBblAndPreflight:
         issues = self._run(files, tmp_path)
         assert not any("bbl format" in w or "BibTeX-format" in w for w in issues.warnings)
 
-    def test_missing_bbl_existing_warn_kept(self, tmp_path):
+    def test_bib_without_bbl_is_silent(self, tmp_path):
         files = {"main.tex": self._main_tex(), "refs.bib": "@article{einstein1905, title={X}}"}
         issues = self._run(files, tmp_path)
-        assert any("no main.bbl shipped" in w for w in issues.warnings)
+        assert issues.errors == []
+        assert not any(".bbl" in w for w in issues.warnings)
+
+    def test_missing_bib_and_bbl_is_error(self, tmp_path):
+        issues = self._run({"main.tex": self._main_tex()}, tmp_path)
+        assert any("\\addbibresource references refs.bib" in e for e in issues.errors)
+
+    def test_shipped_bbl_covers_missing_bib(self, tmp_path):
+        issues = self._run({"main.tex": self._main_tex(), "main.bbl": self._BBL_33}, tmp_path)
+        assert not any("refs.bib" in e for e in issues.errors)
+
+    def test_filecontents_bib_warns_instead_of_error(self, tmp_path):
+        tex = self._main_tex().replace(
+            r"\begin{document}",
+            "\\begin{filecontents*}[overwrite]{refs.bib}\n@article{k, title={X}}\n\\end{filecontents*}\n"
+            r"\begin{document}",
+        )
+        issues = self._run({"main.tex": tex}, tmp_path)
+        assert issues.errors == []
+        assert any("refs.bib" in w and "filecontents" in w for w in issues.warnings)
+
+    def test_filecontents_bib_warns_for_plain_bibliography(self, tmp_path):
+        tex = (
+            "\\begin{filecontents*}{refs.bib}\n@article{k, title={X}}\n\\end{filecontents*}\n"
+            r"\documentclass{article}\begin{document}\cite{k}\bibliography{refs}\end{document}"
+        )
+        issues = self._run({"main.tex": tex}, tmp_path)
+        assert issues.errors == []
+        assert any("refs.bib" in w and "filecontents" in w for w in issues.warnings)
+
+    def test_commented_filecontents_does_not_excuse_missing_bib(self, tmp_path):
+        tex = "% \\begin{filecontents*}{refs.bib}\n" + self._main_tex()
+        issues = self._run({"main.tex": tex}, tmp_path)
+        assert any("refs.bib" in e for e in issues.errors)
+
+    def _with_resource(self, resource):
+        return self._main_tex().replace(r"\addbibresource{refs.bib}", resource)
+
+    @pytest.mark.parametrize("name", ["x.ris", "refs.json", "refs.yaml", "refs.xml"])
+    def test_non_bibtex_data_source_is_kept_and_errors(self, tmp_path, name):
+        from converter import convert
+
+        zp = tmp_path / "in.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("main.tex", self._with_resource(rf"\addbibresource{{{name}}}"))
+            zf.writestr(name, "data")
+        out = tmp_path / "out.zip"
+        issues = convert(zp, out)
+        assert any(name in e and "not BibTeX data" in e for e in issues.errors)
+        assert name in zipfile.ZipFile(out).namelist()
+
+    def test_unsupported_datatype_errors(self, tmp_path):
+        tex = self._with_resource(r"\addbibresource[datatype=ris]{x.ris}")
+        issues = self._run({"main.tex": tex, "x.ris": "TY  - JOUR"}, tmp_path)
+        assert any("not BibTeX data" in e for e in issues.errors)
+
+    def test_biblatexml_datatype_is_accepted(self, tmp_path):
+        tex = self._with_resource(r"\addbibresource[datatype=biblatexml]{refs.bltxml}")
+        issues = self._run({"main.tex": tex, "refs.bltxml": "<bltx:entries/>"}, tmp_path)
+        assert issues.errors == []
+
+    def test_braced_biblatexml_datatype_is_accepted(self, tmp_path):
+        tex = self._with_resource(r"\addbibresource[datatype={biblatexml}]{refs.xml}")
+        issues = self._run({"main.tex": tex, "refs.xml": "<bltx:entries/>"}, tmp_path)
+        assert issues.errors == []
+
+    def test_duplicate_non_bibtex_resource_errors_once(self, tmp_path):
+        tex = self._with_resource("\\addbibresource{x.ris}\n\\addbibresource{x.ris}")
+        issues = self._run({"main.tex": tex, "x.ris": "TY  - JOUR"}, tmp_path)
+        assert sum("not BibTeX data" in e for e in issues.errors) == 1
+
+    def test_directory_named_like_resource_does_not_hide_bib(self, tmp_path):
+        from converter import convert
+
+        zp = tmp_path / "in.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("main.tex", self._with_resource(r"\addbibresource{refs}"))
+            zf.writestr("refs.bib", "@misc{k, title={X}}")
+            zf.writestr("refs/notes.txt", "x")
+        out = tmp_path / "out.zip"
+        convert(zp, out)
+        assert "refs.bib" in zipfile.ZipFile(out).namelist()
+
+    def test_non_bibtex_data_source_with_bbl_is_silent(self, tmp_path):
+        tex = self._with_resource(r"\addbibresource{x.ris}")
+        issues = self._run({"main.tex": tex, "x.ris": "TY  - JOUR", "main.bbl": self._BBL_33}, tmp_path)
+        assert issues.errors == []
+
+    def test_missing_non_bib_data_source_is_error(self, tmp_path):
+        issues = self._run({"main.tex": self._with_resource(r"\addbibresource{x.ris}")}, tmp_path)
+        assert any("references x.ris but" in e for e in issues.errors)
+
+    @pytest.mark.parametrize("arg", ["refs", "refs.v2"])
+    def test_resource_without_bib_extension_errors(self, tmp_path, arg):
+        tex = self._with_resource(rf"\addbibresource{{{arg}}}")
+        issues = self._run({"main.tex": tex, f"{arg}.bib": "@misc{k, title={X}}"}, tmp_path)
+        assert issues.errors == [
+            f"\\addbibresource{{{arg}}} needs the full file name — Biber does not add .bib; "
+            f"use \\addbibresource{{{arg}.bib}}"
+        ]
+
+    def test_resource_without_extension_keeps_bib_in_output(self, tmp_path):
+        from converter import convert
+
+        zp = tmp_path / "in.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("main.tex", self._with_resource(r"\addbibresource{refs}"))
+            zf.writestr("refs.bib", "@misc{k, title={X}}")
+        out = tmp_path / "out.zip"
+        convert(zp, out)
+        assert "refs.bib" in zipfile.ZipFile(out).namelist()
+
+    def test_duplicate_resource_without_extension_errors_once(self, tmp_path):
+        tex = self._with_resource("\\addbibresource{refs}\n\\addbibresource{refs}")
+        issues = self._run({"main.tex": tex, "refs.bib": "@misc{k, title={X}}"}, tmp_path)
+        assert sum("needs the full file name" in e for e in issues.errors) == 1
+        assert not any("references refs" in e for e in issues.errors)
+
+    def test_uppercase_bib_suffix_is_kept(self, tmp_path):
+        tex = self._with_resource(r"\addbibresource{REFS.BIB}")
+        issues = self._run({"main.tex": tex, "REFS.BIB": "@misc{k, title={X}}"}, tmp_path)
+        assert issues.errors == []
+
+    def test_jobname_resource_resolves_to_main_bib(self, tmp_path):
+        from converter import convert
+
+        zp = tmp_path / "in.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("main.tex", self._with_resource(r"\addbibresource{\jobname.bib}"))
+            zf.writestr("main.bib", "@misc{k, title={X}}")
+        out = tmp_path / "out.zip"
+        issues = convert(zp, out)
+        assert issues.errors == []
+        assert "main.bib" in zipfile.ZipFile(out).namelist()
+
+    def test_missing_jobname_bib_is_error(self, tmp_path):
+        issues = self._run({"main.tex": self._with_resource(r"\addbibresource{\jobname.bib}")}, tmp_path)
+        assert any("references main.bib but" in e for e in issues.errors)
+
+    def test_jobname_bibliography_resolves_to_main_bib(self):
+        assert find_used_bib_files([r"\bibliography{\jobname}"], "paper") == {"paper.bib"}
+
+    def test_other_macro_bib_name_is_not_missing(self, tmp_path):
+        issues = self._run({"main.tex": self._with_resource(r"\addbibresource{\bibdir.bib}")}, tmp_path)
+        assert issues.errors == []
+
+    def test_remote_bib_resource_warns_without_bbl(self, tmp_path):
+        url = "https://example.org/refs.bib"
+        issues = self._run({"main.tex": self._with_resource(rf"\addbibresource[location=remote]{{{url}}}")}, tmp_path)
+        assert issues.errors == []
+        assert any(url in w and "network" in w for w in issues.warnings)
+
+    def test_remote_bib_resource_with_bbl_is_silent(self, tmp_path):
+        tex = self._with_resource(r"\addbibresource[location=remote]{https://example.org/refs.bib}")
+        issues = self._run({"main.tex": tex, "main.bbl": self._BBL_33}, tmp_path)
+        assert not any("network" in w for w in issues.warnings)
 
     # ── bundled biblatex.sty ──
 
@@ -3457,6 +3717,7 @@ class TestBiblatexBblAndPreflight:
         }
         issues = self._run(files, tmp_path)
         assert any("bundled biblatex.sty" in w for w in issues.warnings)
+        assert not any("custom style file kept" in w for w in issues.warnings)
 
     def test_no_bundled_sty_silent(self, tmp_path):
         files = {"main.tex": self._main_tex(), "main.bbl": self._BBL_33}
@@ -3527,3 +3788,597 @@ class TestUsesBiblatexComments:
         from pipeline.deps import uses_biblatex
 
         assert not uses_biblatex(["% \\addbibresource{refs.bib}"])
+
+
+_DOC = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n"
+_XE_README = '{"process": {"compiler": "xelatex"}}'
+
+
+def _convert_files(files: dict, tmp_path, dry_run=False, **kwargs):
+    from converter import convert
+
+    zp = tmp_path / "in.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    out = tmp_path / "out.zip"
+    issues = convert(zp, out, dry_run=dry_run, **kwargs)
+    names = set() if dry_run else set(zipfile.ZipFile(out).namelist())
+    return issues, names
+
+
+class TestAncillaryAndMintedCache:
+    def test_anc_files_kept(self, tmp_path):
+        issues, names = _convert_files({"main.tex": _DOC, "anc/data.csv": "1,2", "anc/sub/code.py": "x=1"}, tmp_path)
+        assert {"anc/data.csv", "anc/sub/code.py"} <= names
+        assert not issues.errors
+
+    def test_nested_anc_not_ancillary(self, tmp_path):
+        _, names = _convert_files({"main.tex": _DOC, "extra/anc/data.csv": "1,2"}, tmp_path)
+        assert "extra/anc/data.csv" not in names
+
+    def test_tex_in_anc_warns(self, tmp_path):
+        issues, names = _convert_files({"main.tex": _DOC, "anc/notes.tex": "hi"}, tmp_path)
+        assert "anc/notes.tex" in names
+        assert any("anc/notes.tex is a .tex file in anc/" in w for w in issues.warnings)
+
+    def test_anc_images_not_resized(self, tmp_path):
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (400, 300)).save(buf, format="PNG")
+        _, names = _convert_files({"main.tex": _DOC, "anc/big.png": buf.getvalue()}, tmp_path, resize=100)
+        with zipfile.ZipFile(tmp_path / "out.zip") as zf:
+            assert Image.open(io.BytesIO(zf.read("anc/big.png"))).size == (400, 300)
+
+    def test_minted_without_cache_errors(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{minted}\n\\begin{document}x\\end{document}\n"
+        issues, _ = _convert_files({"main.tex": src}, tmp_path, dry_run=True)
+        assert any("minted} requires shell-escape" in e for e in issues.errors)
+
+    def test_minted_with_cache_warns_and_keeps_cache(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{minted}\n\\begin{document}x\\end{document}\n"
+        issues, names = _convert_files({"main.tex": src, "_minted/abc.highlight.minted": "c"}, tmp_path)
+        assert not any("minted" in e for e in issues.errors)
+        assert any("shipped _minted cache" in w for w in issues.warnings)
+        assert "_minted/abc.highlight.minted" in names
+
+    def test_minted_v2_cache_still_errors(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{minted}\n\\begin{document}x\\end{document}\n"
+        issues, names = _convert_files({"main.tex": src, "_minted-main/x.pygtex": "c"}, tmp_path)
+        assert any("requires shell-escape" in e for e in issues.errors)
+        assert "_minted-main/x.pygtex" in names
+
+    def test_minted_cache_dropped_without_minted(self, tmp_path):
+        _, names = _convert_files({"main.tex": _DOC, "_minted/abc.highlight.minted": "c"}, tmp_path)
+        assert not any(n.startswith("_minted") for n in names)
+
+    def test_hidden_and_build_junk_in_anc_dropped(self, tmp_path):
+        files = {
+            "main.tex": _DOC,
+            "anc/.env": "SECRET=1",
+            "anc/run.aux": "a",
+            "anc/run.log": "l",
+            "anc/x.tex~": "b",
+            "anc/n.synctex.gz": "s",
+            "anc/keep.csv": "1",
+        }
+        _, names = _convert_files(files, tmp_path)
+        assert {n for n in names if n.startswith("anc/")} == {"anc/keep.csv"}
+
+    def test_anc_bib_not_normalized(self, tmp_path):
+        files = {
+            "main.tex": "\\documentclass{article}\n\\begin{document}\\cite{a}\n\\bibliography{refs}\n\\end{document}\n",
+            "refs.bib": "@article{a, title={A}}\n",
+            "anc/refs.bib": "@article{zzz_uncited,   title={Z}}\n",
+        }
+        _convert_files(files, tmp_path)
+        with zipfile.ZipFile(tmp_path / "out.zip") as zf:
+            assert zf.read("anc/refs.bib").decode() == "@article{zzz_uncited,   title={Z}}\n"
+
+    def test_empty_minted_dir_still_errors(self, tmp_path):
+        from converter import convert
+
+        src_dir = tmp_path / "src"
+        (src_dir / "_minted").mkdir(parents=True)
+        (src_dir / "main.tex").write_text(
+            "\\documentclass{article}\n\\usepackage{minted}\n\\begin{document}x\\end{document}\n"
+        )
+        zp = tmp_path / "in.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.write(src_dir / "main.tex", "main.tex")
+            zf.write(src_dir / "_minted", "_minted/")
+        issues = convert(zp, tmp_path / "out.zip", dry_run=True)
+        assert any("requires shell-escape" in e for e in issues.errors)
+
+
+class TestProcessorDirectives:
+    _FONTSPEC = "\\documentclass{article}\n\\usepackage{fontspec}\n\\begin{document}x\\end{document}\n"
+
+    def test_fontspec_error_cites_00readme_json(self, tmp_path):
+        issues, _ = _convert_files({"main.tex": self._FONTSPEC}, tmp_path, dry_run=True)
+        (msg,) = [e for e in issues.errors if "fontspec" in e]
+        assert '{"process": {"compiler": "xelatex"}}' in msg
+        assert "nohypertex" not in msg
+
+    def test_fontspec_with_json_readme_ok(self, tmp_path):
+        issues, _ = _convert_files({"main.tex": self._FONTSPEC, "00README.json": _XE_README}, tmp_path, dry_run=True)
+        assert not issues.errors
+
+    def test_lualatex_readme_errors(self, tmp_path):
+        files = {"main.tex": self._FONTSPEC, "00README.json": '{"process": {"compiler": "lualatex"}}'}
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert any("00README requests lualatex" in e for e in issues.errors)
+        assert any("fontspec" in e for e in issues.errors)
+
+    def test_yaml_readme_warns(self, tmp_path):
+        issues, _ = _convert_files({"main.tex": _DOC, "00README.yml": "compiler: pdflatex\n"}, tmp_path, dry_run=True)
+        assert any(w.startswith("00README.yml is not a format arXiv documents") for w in issues.warnings)
+
+    def test_yaml_readme_is_not_a_xelatex_opt_in(self, tmp_path):
+        files = {"main.tex": self._FONTSPEC, "00README.yaml": "compiler: xelatex\n"}
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert any("fontspec" in e for e in issues.errors)
+
+    def test_lualatex_mentioned_outside_compiler_not_an_error(self, tmp_path):
+        files = {"main.tex": _DOC, "00README.json": '{"process": {"compiler": "pdflatex"}, "note": "was lualatex"}'}
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert not issues.errors
+
+    def test_lualatex_in_legacy_readme_not_an_error(self, tmp_path):
+        files = {"main.tex": _DOC, "00README.XXX": "main-lualatex-notes.pdf ignore\n"}
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert not issues.errors
+
+    def test_pdfoutput_conditional_not_flagged(self, tmp_path):
+        src = "\\ifnum\\pdfoutput=1 \\relax\\fi\n" + _DOC
+        files = {"main.tex": src, "00README.json": '{"process": {"compiler": "latex"}}'}
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert not any("pdfoutput" in w for w in issues.warnings)
+
+    def test_pdfoutput_zero_without_readme_warns(self, tmp_path):
+        issues, _ = _convert_files({"main.tex": "\\pdfoutput=0\n" + _DOC}, tmp_path, dry_run=True)
+        assert any("\\pdfoutput=0 makes pdflatex write DVI" in w for w in issues.warnings)
+
+    def test_pdfoutput_with_xelatex_warns(self, tmp_path):
+        src = "\\pdfoutput=1\n" + self._FONTSPEC
+        issues, _ = _convert_files({"main.tex": src, "00README.json": _XE_README}, tmp_path, dry_run=True)
+        assert any("\\pdfoutput is set but 00README selects" in w for w in issues.warnings)
+
+    def test_pdfoutput_with_latex_mode_warns(self, tmp_path):
+        files = {"main.tex": "\\pdfoutput=1\n" + _DOC, "00README.json": '{"process": {"compiler": "latex"}}'}
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert any("\\pdfoutput is set" in w for w in issues.warnings)
+
+    def test_pdfoutput_with_pdflatex_silent(self, tmp_path):
+        issues, _ = _convert_files({"main.tex": "\\pdfoutput=1\n" + _DOC}, tmp_path, dry_run=True)
+        assert not any("pdfoutput" in w for w in issues.warnings)
+
+
+class TestMissingTargets:
+    def test_missing_input_warns(self, tmp_path):
+        src = "\\documentclass{article}\n\\begin{document}\n\\input{nothere}\n\\end{document}\n"
+        issues, _ = _convert_files({"main.tex": src}, tmp_path, dry_run=True)
+        assert any("\\input/\\include/\\subfile target not found: nothere" in w for w in issues.warnings)
+
+    def test_missing_nested_input_warns(self, tmp_path):
+        files = {
+            "main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{a}\n\\end{document}\n",
+            "a.tex": "\\input{b}",
+        }
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert any("target not found: b" in w for w in issues.warnings)
+
+    def test_macro_input_not_reported(self, tmp_path):
+        src = "\\documentclass{article}\n\\begin{document}\n\\input{\\sectiondir/a}\n\\end{document}\n"
+        issues, _ = _convert_files({"main.tex": src}, tmp_path, dry_run=True)
+        assert not any("target not found" in w for w in issues.warnings)
+
+    def test_missing_image_warns(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{nofig}\n\\end{document}\n"
+        issues, _ = _convert_files({"main.tex": src}, tmp_path, dry_run=True)
+        assert any("\\includegraphics target not found: nofig" in w for w in issues.warnings)
+
+    def test_mwe_example_image_not_reported(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{example-image-a}\n\\end{document}\n"
+        issues, _ = _convert_files({"main.tex": src}, tmp_path, dry_run=True)
+        assert not any("target not found" in w for w in issues.warnings)
+
+    def test_uppercase_extension_image_not_reported(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{fig}\n\\end{document}\n"
+        issues, names = _convert_files({"main.tex": src, "fig.PNG": b"\x89PNG"}, tmp_path)
+        assert not any("target not found" in w for w in issues.warnings)
+        assert "fig.PNG" in names
+
+    def test_present_targets_silent(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{a}\n\\includegraphics{f.png}\n\\end{document}\n"
+        issues, _ = _convert_files({"main.tex": src, "a.tex": "A", "f.png": b"\x89PNG"}, tmp_path, dry_run=True)
+        assert not any("target not found" in w for w in issues.warnings)
+
+
+class TestSubdirMainResolution:
+    def test_root_relative_input_kept_for_subdir_main(self, tmp_path):
+        files = {
+            "paper/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{paper/sec}\n\\end{document}\n",
+            "paper/sec.tex": "S",
+            "figs/f.png": b"\x89PNG",
+        }
+        issues, names = _convert_files(files, tmp_path)
+        assert "paper/sec.tex" in names
+        assert not any("target not found" in w for w in issues.warnings)
+
+    def test_main_dir_relative_input_still_kept(self, tmp_path):
+        files = {
+            "paper/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{sec}\n\\end{document}\n",
+            "paper/sec.tex": "S",
+            "other.txt": "x",
+        }
+        _, names = _convert_files(files, tmp_path)
+        assert "paper/sec.tex" in names
+
+    def test_root_copy_preferred_over_main_dir_copy(self, tmp_path):
+        files = {
+            "paper/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{sec}\n\\end{document}\n",
+            "paper/sec.tex": "local",
+            "sec.tex": "root",
+        }
+        _, names = _convert_files(files, tmp_path)
+        assert "sec.tex" in names
+
+    def test_subdir_warning_says_paths_resolve_from_root(self, tmp_path):
+        files = {"paper/main.tex": _DOC, "other.txt": "x"}
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        (msg,) = [w for w in issues.warnings if "not at the submission root" in w]
+        assert "resolve from there" in msg and "will not find" not in msg
+
+    def test_wrapper_refs_through_folder_reported(self, tmp_path):
+        files = {
+            "paper/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{paper/sec}\n\\end{document}\n",
+            "paper/sec.tex": "S",
+        }
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert any("target not found: paper/sec" in w for w in issues.warnings)
+
+    def test_wrapper_still_unwrapped_normally(self, tmp_path):
+        files = {
+            "proj/main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{sec}\n\\end{document}\n",
+            "proj/sec.tex": "S",
+        }
+        issues, names = _convert_files(files, tmp_path)
+        assert names == {"main.tex", "sec.tex"}
+
+
+class TestMissingTargetFalsePositives:
+    def _warns(self, files, tmp_path):
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        return [w for w in issues.warnings if "target not found" in w]
+
+    def test_texlive_inputs_skipped(self, tmp_path):
+        src = "\\input{glyphtounicode}\n\\documentclass{article}\n\\begin{document}\n\\input{epsf}\n\\end{document}\n"
+        assert not self._warns({"main.tex": src}, tmp_path)
+
+    def test_filecontents_generated_input_skipped(self, tmp_path):
+        src = (
+            "\\begin{filecontents*}{gen.tex}\nX\n\\end{filecontents*}\n"
+            "\\documentclass{article}\n\\begin{document}\n\\input{gen}\n\\end{document}\n"
+        )
+        assert not self._warns({"main.tex": src}, tmp_path)
+
+    def test_build_outputs_skipped(self, tmp_path):
+        src = "\\documentclass{article}\n\\begin{document}\n\\input{main.toc}\n\\end{document}\n"
+        assert not self._warns({"main.tex": src}, tmp_path)
+
+    def test_refs_inside_verbatim_skipped(self, tmp_path):
+        src = (
+            "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n"
+            "\\begin{verbatim}\n\\input{inverb}\n\\includegraphics{verbimg}\n\\end{verbatim}\n\\end{document}\n"
+        )
+        assert not self._warns({"main.tex": src}, tmp_path)
+
+    def test_quoted_image_ref_resolved_and_kept(self, tmp_path):
+        src = '\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{"figs/space name"}\n\\end{document}\n'
+        issues, names = _convert_files({"main.tex": src, "figs/space name.png": b"\x89PNG"}, tmp_path)
+        assert not [w for w in issues.warnings if "target not found" in w]
+        assert "figs/space name.png" in names
+
+    def test_same_name_elsewhere_still_reported(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{y}\n\\end{document}\n"
+        assert self._warns({"main.tex": src, "figs/y.png": b"\x89PNG"}, tmp_path)
+
+    def test_externalized_tikz_figures_skipped(self, tmp_path):
+        src = (
+            "\\documentclass{article}\n\\usepackage{tikz}\n\\usetikzlibrary{external}\n\\tikzexternalize\n"
+            "\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{main-figure0}\n\\end{document}\n"
+        )
+        assert not self._warns({"main.tex": src}, tmp_path)
+
+    def test_directory_named_tex_does_not_crash(self, tmp_path):
+        issues, _ = _convert_files({"paper/main.tex": _DOC, "paper/figs.tex/a.png": b"\x89PNG"}, tmp_path)
+        assert not issues.errors
+
+
+class TestMissingTargetRound2:
+    def _warns(self, files, tmp_path):
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        return [w for w in issues.warnings if "target not found" in w]
+
+    def test_padded_and_quoted_missing_refs_reported(self, tmp_path):
+        src = (
+            "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n"
+            '\\includegraphics{"missingq"}\n\\includegraphics{ missings }\n\\input{ missingi }\n\\end{document}\n'
+        )
+        warns = self._warns({"main.tex": src}, tmp_path)
+        assert any(w.startswith("\\includegraphics target not found: missingq ") for w in warns)
+        assert any(w.startswith("\\includegraphics target not found: missings ") for w in warns)
+        assert any(w.startswith("\\input/\\include/\\subfile target not found: missingi ") for w in warns)
+
+    def test_mixed_case_extension_not_accepted(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{mixed}\n\\end{document}\n"
+        assert self._warns({"main.tex": src, "mixed.Png": b"\x89PNG"}, tmp_path)
+
+    def test_file_in_cwd_does_not_hide_missing_input(self, tmp_path, monkeypatch):
+        (tmp_path / "cwd").mkdir()
+        (tmp_path / "cwd" / "sectionx.tex").write_text("x")
+        monkeypatch.chdir(tmp_path / "cwd")
+        src = "\\documentclass{article}\n\\begin{document}\n\\input{sectionx}\n\\end{document}\n"
+        assert self._warns({"main.tex": src}, tmp_path)
+
+    def test_ifnum_with_spaces_not_flagged(self, tmp_path):
+        src = "\\ifnum  \\pdfoutput = 1 \\relax\\fi\n" + _DOC
+        files = {"main.tex": src, "00README.json": '{"process": {"compiler": "latex"}}'}
+        issues, _ = _convert_files(files, tmp_path, dry_run=True)
+        assert not any("pdfoutput" in w for w in issues.warnings)
+
+    def test_directory_case_mismatch_reported(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{figs/a.png}\n\\end{document}\n"
+        assert self._warns({"main.tex": src, "Figs/a.png": b"\x89PNG"}, tmp_path)
+
+    def test_starred_and_overpic_missing_refs_reported(self, tmp_path):
+        src = (
+            "\\documentclass{article}\n\\usepackage{graphicx,overpic}\n\\begin{document}\n"
+            "\\includegraphics*[width=1cm]{missing_star}\n\\begin{overpic}[scale=.5]{missing_overpic}\\end{overpic}\n"
+            "\\end{document}\n"
+        )
+        warns = self._warns({"main.tex": src}, tmp_path)
+        assert any("target not found: missing_star " in w for w in warns)
+        assert any("target not found: missing_overpic " in w for w in warns)
+
+    def test_kpsewhich_called_once_for_many_missing_refs(self, tmp_path, monkeypatch):
+        import pipeline.preflight as pf
+
+        calls = []
+        monkeypatch.setattr(pf.shutil, "which", lambda name: "/usr/bin/kpsewhich")
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            out = "/dist" if "-var-value" in cmd else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        monkeypatch.setattr(pf.subprocess, "run", fake_run)
+        figs = "".join(f"\\includegraphics{{figs/f{i}}}\n" for i in range(40))
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n" + figs + "\\end{document}\n"
+        warns = self._warns({"main.tex": src}, tmp_path)
+        assert len(warns) == 40
+        assert len(calls) == 2
+
+    def test_starred_includegraphics_image_kept(self, tmp_path):
+        src = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics*[width=1cm]{fig}\n\\end{document}\n"
+        issues, names = _convert_files({"main.tex": src, "fig.png": b"\x89PNG"}, tmp_path)
+        assert "fig.png" in names
+
+
+class TestEmptyFiles:
+    """arXiv's upload removes zero-length files, breaking anything that loads them."""
+
+    _MAIN = "\\documentclass{article}\\begin{document}\\input{sec}\\end{document}"
+
+    def _run(self, files: dict, tmp_path: Path, **kwargs):
+        from converter import convert
+
+        inp = tmp_path / "in.zip"
+        with zipfile.ZipFile(inp, "w") as zf:
+            for name, content in files.items():
+                zf.writestr(name, content)
+        out = tmp_path / "out.zip"
+        captured = io.StringIO()
+        sys.stdout = captured
+        try:
+            issues = convert(inp, out, **kwargs)
+        finally:
+            sys.stdout = sys.__stdout__
+        return issues, out
+
+    def test_kept_empty_file_warns_with_relative_path(self, tmp_path):
+        issues, _ = self._run({"main.tex": self._MAIN, "sub/sec.tex": "", "sec.tex": ""}, tmp_path)
+        empty = [w for w in issues.warnings if w.startswith("empty file:")]
+        assert empty == [
+            "empty file: sec.tex — arXiv removes empty files at upload, so "
+            "anything that inputs or loads it will fail; add content or drop the reference"
+        ]
+
+    def test_removed_empty_file_does_not_warn(self, tmp_path):
+        files = {"main.tex": self._MAIN, "sec.tex": "text", "aux/main.out": ""}
+        issues, _ = self._run(files, tmp_path)
+        assert not [w for w in issues.warnings if w.startswith("empty file:")]
+
+    def test_empty_file_warns_in_dry_run(self, tmp_path):
+        issues, _ = self._run({"main.tex": self._MAIN, "sec.tex": ""}, tmp_path, dry_run=True)
+        assert any(w.startswith("empty file: sec.tex") for w in issues.warnings)
+
+    def test_comment_only_tex_is_not_emptied(self, tmp_path):
+        issues, out = self._run({"main.tex": self._MAIN, "sec.tex": "% TODO: write this\n"}, tmp_path)
+        with zipfile.ZipFile(out) as zf:
+            assert zf.read("sec.tex") == b"%\n"
+        assert not [w for w in issues.warnings if w.startswith("empty file:")]
+
+
+class TestGlossaryFiles:
+    """arXiv runs no glossary tool, so the files LaTeX reads back must ship (#258)."""
+
+    def _run(self, files: dict, tmp_path: Path, **kwargs):
+        from converter import convert
+
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        inp = tmp_path / "in.zip"
+        with zipfile.ZipFile(inp, "w") as zf:
+            for name, content in files.items():
+                zf.writestr(name, content)
+        out = tmp_path / "out.zip"
+        sys.stdout = io.StringIO()
+        try:
+            issues = convert(inp, out, **kwargs)
+        finally:
+            sys.stdout = sys.__stdout__
+        return issues
+
+    @staticmethod
+    def _doc(preamble: str = "", body: str = "hi") -> str:
+        return f"\\documentclass{{article}}{preamble}\\begin{{document}}{body}\\end{{document}}"
+
+    def test_find_glossary_types(self):
+        from pipeline.deps import find_glossary_types
+
+        src = (
+            "\\newglossary[nlg]{notation}{not}{ntn}{Notation}\n"
+            "\\newglossary*{rules}{Rules}\n"
+            "\\altnewglossary{lists}{lst}{Lists}\n"
+            "% \\newglossary{commented}{cmt}{cmo}{C}\n"
+            "\\newcommand{\\mk}[1]{\\newglossary{#1}{x}{y}{T}}\n"
+        )
+        aux = "\\@newglossary{fromaux}{alg2}{in2}{out2}\n"
+        types = find_glossary_types([src], [aux])
+        assert types["notation"] == "not"
+        assert types["rules"] == "rules-gls"
+        assert types["lists"] == "lst-gls"
+        assert types["fromaux"] == "in2"
+        assert types["acronym"] == "acr" and types["abbreviations"] == "gls-abr"
+        assert "commented" not in types and "#1" not in types
+
+    def test_is_glstex(self):
+        from pipeline.deps import is_glstex
+
+        assert is_glstex("main.glstex", "main") and is_glstex("main-2.glstex", "main")
+        assert not is_glstex("other.glstex", "main") and not is_glstex("main-x.glstex", "main")
+
+    def test_default_outputs_kept_inputs_and_logs_removed(self, tmp_path):
+        ship = ["main.acr", "main.sls", "main.gls-abr", "main.glstex", "main-1.glstex"]
+        drop = ["main.glo", "main.acn", "main.slo", "main.glg", "main.alg", "main.glsdefs", "other.acr"]
+        files = {"main.tex": self._doc(), **{n: "x" for n in ship + drop}}
+        issues = self._run(files, tmp_path, dry_run=True)
+        assert set(ship) <= set(issues.kept_files)
+        assert set(drop) <= set(issues.removed_files)
+
+    def test_declared_glossary_types_kept(self, tmp_path):
+        pre = "\\newglossary[nlg]{notation}{not}{ntn}{Notation}\\newglossary*{rules}{Rules}\\altnewglossary{lists}{lst}{L}"
+        ship = ["main.not", "main.rules-gls", "main.lst-gls"]
+        files = {"main.tex": self._doc(pre), **{n: "x" for n in ship}, "main.ntn": "x"}
+        issues = self._run(files, tmp_path, dry_run=True)
+        assert set(ship) <= set(issues.kept_files)
+        assert "main.ntn" in issues.removed_files
+
+    def test_type_recorded_only_in_aux_is_kept(self, tmp_path):
+        files = {
+            "main.tex": self._doc(),
+            "aux/main.aux": "\\@newglossary{custom}{clg}{cgs}{cgo}\n",
+            "main.cgs": "x",
+        }
+        issues = self._run(files, tmp_path, dry_run=True)
+        assert "main.cgs" in issues.kept_files
+        assert "aux/main.aux" in issues.removed_files
+
+    def test_output_left_in_subdirectory_warns_and_is_not_moved(self, tmp_path):
+        files = {"main.tex": self._doc("\\usepackage[acronym]{glossaries}", "\\printacronyms"), "aux/main.acr": "x"}
+        issues = self._run(files, tmp_path, dry_run=True)
+        assert any(w.startswith("main.acr is only in aux/main.acr") for w in issues.warnings)
+        assert not any("\\printacronyms used" in w for w in issues.warnings)
+        assert "main.acr" not in issues.kept_files
+
+    def test_printacronyms_without_acr_warns(self, tmp_path):
+        files = {"main.tex": self._doc("\\usepackage[acronym]{glossaries}", "\\printacronyms")}
+        issues = self._run(files, tmp_path, dry_run=True)
+        assert any(w.startswith("\\printacronyms used but no .acr file at root") for w in issues.warnings)
+
+    def test_printacronyms_with_acr_silent(self, tmp_path):
+        files = {"main.tex": self._doc("\\usepackage[acronym]{glossaries}", "\\printacronyms"), "main.acr": "x"}
+        issues = self._run(files, tmp_path, dry_run=True)
+        assert not any("\\printacronyms used" in w for w in issues.warnings)
+
+    def test_printglossary_custom_type_needs_its_own_file(self, tmp_path):
+        pre = "\\newglossary[nlg]{notation}{not}{ntn}{Notation}"
+        body = "\\printglossary\\printglossary[type=notation]"
+        issues = self._run({"main.tex": self._doc(pre, body), "main.gls": "x"}, tmp_path, dry_run=True)
+        assert any(w.startswith("\\printglossary used but no .not file at root") for w in issues.warnings)
+        assert not any("no .gls file" in w for w in issues.warnings)
+
+    def test_bib2gls_resources_without_glstex_warn(self, tmp_path):
+        pre = "\\usepackage[record]{glossaries-extra}\\GlsXtrLoadResources[src=terms]"
+        issues = self._run({"main.tex": self._doc(pre, "\\printunsrtglossaries")}, tmp_path, dry_run=True)
+        assert any(w.startswith("\\GlsXtrLoadResources used but no main.glstex") for w in issues.warnings)
+        issues = self._run({"main.tex": self._doc(pre), "main.glstex": "x"}, tmp_path / "x", dry_run=True)
+        assert not any("GlsXtrLoadResources" in w for w in issues.warnings)
+
+    # Regressions found in review of #260.
+
+    def test_printglossary_acronymtype_resolves(self, tmp_path):
+        pre = "\\usepackage[acronym]{glossaries}\\makeglossaries"
+        issues = self._run({"main.tex": self._doc(pre, "\\printglossary[type=\\acronymtype]")}, tmp_path, dry_run=True)
+        assert any(w.startswith("\\printglossary used but no .acr file") for w in issues.warnings)
+
+    def test_unresolved_type_macro_falls_back_to_main(self, tmp_path):
+        issues = self._run({"main.tex": self._doc("", "\\printglossary[type=\\mytype]")}, tmp_path, dry_run=True)
+        assert any(w.startswith("\\printglossary used but no .gls file") for w in issues.warnings)
+
+    def test_acro_package_printacronyms_needs_no_file(self, tmp_path):
+        pre = "\\usepackage{acro}\\DeclareAcronym{x}{short=X,long=Ex}"
+        issues = self._run({"main.tex": self._doc(pre, "\\ac{x}\\printacronyms")}, tmp_path, dry_run=True)
+        assert not any(".acr" in w for w in issues.warnings)
+
+    def test_unused_file_in_subdirectory_does_not_warn(self, tmp_path):
+        issues = self._run({"main.tex": self._doc(), "build/main.ind": "x"}, tmp_path, dry_run=True)
+        assert not any("main.ind" in w for w in issues.warnings)
+
+    def test_misplaced_copies_warn_once(self, tmp_path):
+        files = {
+            "main.tex": self._doc("\\usepackage[acronym]{glossaries}", "\\printacronyms"),
+            "build/main.acr": "x",
+            "out/main.acr": "x",
+        }
+        issues = self._run(files, tmp_path, dry_run=True)
+        assert [w for w in issues.warnings if "main.acr" in w] == [
+            "main.acr is only in build/main.acr, out/main.acr — LaTeX reads it from the submission root, "
+            "so arXiv will not find it; copy it there and re-run latex2arxiv"
+        ]
+
+    def test_printglossary_options_with_brackets(self, tmp_path):
+        pre = "\\usepackage[symbols]{glossaries}"
+        body = "\\printglossary[title={A [b]},type=symbols]"
+        issues = self._run({"main.tex": self._doc(pre, body), "main.gls": "x"}, tmp_path, dry_run=True)
+        assert any(w.startswith("\\printglossary used but no .sls file") for w in issues.warnings)
+
+    def test_printglossaries_checks_every_defined_type(self, tmp_path):
+        pre = "\\usepackage[acronym]{glossaries}"
+        issues = self._run({"main.tex": self._doc(pre, "\\printglossaries"), "main.gls": "x"}, tmp_path, dry_run=True)
+        assert any(w.startswith("\\printglossaries used but no .acr file") for w in issues.warnings)
+
+    def test_printglossaries_with_nomain_skips_main(self, tmp_path):
+        pre = "\\usepackage[nomain,acronym]{glossaries}"
+        issues = self._run({"main.tex": self._doc(pre, "\\printglossaries"), "main.acr": "x"}, tmp_path, dry_run=True)
+        assert not any("printglossaries" in w for w in issues.warnings)
+
+    def test_abbreviation_type_macros_resolve(self, tmp_path):
+        pre = "\\usepackage[abbreviations]{glossaries-extra}"
+        for macro in ("\\acronymtype", "\\glsxtrabbrvtype"):
+            files = {"main.tex": self._doc(pre, f"\\printglossary[type={macro}]"), "main.gls-abr": "x"}
+            issues = self._run(files, tmp_path / macro.strip("\\"), dry_run=True)
+            assert not any("printglossary used" in w for w in issues.warnings), macro
+
+    def test_option_set_to_false_defines_no_type(self, tmp_path):
+        pre = "\\usepackage[acronym=false]{glossaries}"
+        issues = self._run({"main.tex": self._doc(pre, "\\printglossaries"), "main.gls": "x"}, tmp_path, dry_run=True)
+        assert not any(".acr" in w for w in issues.warnings)
+
+    def test_printglossary_options_with_nested_braces(self, tmp_path):
+        pre = "\\usepackage[symbols]{glossaries}"
+        body = "\\printglossary[title={\\textbf{S}},type=symbols]"
+        issues = self._run({"main.tex": self._doc(pre, body), "main.gls": "x"}, tmp_path, dry_run=True)
+        assert any(w.startswith("\\printglossary used but no .sls file") for w in issues.warnings)

@@ -5,12 +5,22 @@ converter.py and called inline from convert() at their original call sites
 (call-site order is part of the public behavior contract — do not consolidate)."""
 
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
-from pipeline.deps import uses_biblatex
+from pipeline.deps import (
+    find_bib_resources,
+    find_defined_glossary_types,
+    find_glossary_types,
+    is_ancillary,
+    uses_biblatex,
+)
+from pipeline.tex import _VERBATIM_ENVS
 from pipeline.types import Issues
 
-# Packages that require shell-escape; arXiv compiles without it, so these fail.
+# Packages that require shell-escape, which arXiv compiles without.
 # Matched by exact name against comma-split \usepackage arguments, not as a regex
 # substring — otherwise 'pst-pdf' would falsely match inside 'auto-pst-pdf'.
 _SHELL_ESCAPE_PKGS = frozenset({"minted", "pythontex", "shellesc", "auto-pst-pdf", "pst-pdf"})
@@ -28,11 +38,19 @@ _MAX_PNG_PIXELS = 34_000_000
 _ARXIV_BBL_FORMAT_CURRENT = "3.3"
 _ARXIV_BBL_FORMAT_TL2023 = "3.2"
 _BBL_VERSION_RE = re.compile(r"\$\s*biblatex bbl format version\s+([0-9.]+)\s*\$")
+_FILECONTENTS_RE = re.compile(r"\\begin\{filecontents\*?\}(?:\[[^\]]*\])?\{([^}]+)\}")
+_BIBER_DATATYPES = {"bibtex", "biblatexml"}
+_NON_BIBTEX_SUFFIXES = {".ris", ".rdf", ".xml", ".bltxml", ".json", ".yaml", ".yml"}
+
+
+_README_NAMES = ("00README", "00README.XXX", "00README.json")
+_PDFOUTPUT_SET_RE = re.compile(r"\\pdfoutput\s*=\s*(\d)")
+_IFNUM_TAIL_RE = re.compile(r"\\ifnum\s*$")
 
 
 def _has_latex_dvips_mode(root: Path) -> bool:
     """Return True if a 00README file at root specifies latex (dvips) or tex compiler."""
-    for name in ("00README", "00README.XXX", "00README.json", "00README.yaml", "00README.yml"):
+    for name in _README_NAMES:
         readme = root / name
         if not readme.exists():
             continue
@@ -52,14 +70,11 @@ def _has_latex_dvips_mode(root: Path) -> bool:
 
 
 def _has_xelatex_mode(root: Path) -> bool:
-    """Return True if a 00README at root opts into XeLaTeX or LuaLaTeX.
+    """Return True if a 00README at root opts into XeLaTeX.
 
-    Mirrors :func:`_has_latex_dvips_mode`. Matches either the modern
-    ``compiler: xelatex`` / ``compiler: lualatex`` directive in 00README /
-    00README.json / 00README.yaml, or the legacy ``nohypertex,xelatex`` form
-    used in 00README.XXX.
+    Mirrors :func:`_has_latex_dvips_mode`.
     """
-    for name in ("00README", "00README.XXX", "00README.json", "00README.yaml", "00README.yml"):
+    for name in _README_NAMES:
         readme = root / name
         if not readme.exists():
             continue
@@ -67,13 +82,113 @@ def _has_xelatex_mode(root: Path) -> bool:
             content = readme.read_text(encoding="utf-8", errors="replace").lower()
         except OSError:
             continue
-        # Modern: "compiler": "xelatex" / compiler: lualatex.
-        if re.search(r'"?compiler"?\s*[:=]\s*"?(xelatex|lualatex)', content):
+        if re.search(r'"?compiler"?\s*[:=]\s*"?xelatex', content):
             return True
-        # Legacy XXX format: a nohypertex line that also mentions xelatex/lualatex.
-        if name == "00README.XXX" and re.search(r"(xelatex|lualatex)", content):
+        if name == "00README.XXX" and "xelatex" in content:
             return True
     return False
+
+
+def _readme_requests_lualatex(root: Path) -> bool:
+    for name in ("00README", "00README.json"):
+        readme = root / name
+        try:
+            content = readme.read_text(encoding="utf-8", errors="replace").lower()
+        except OSError:
+            continue
+        if re.search(r'"?compiler"?\s*[:=]\s*"?lualatex\b', content):
+            return True
+    return False
+
+
+def _has_minted_cache(root: Path) -> bool:
+    """True if root `_minted/` holds minted v3 cache files (`*.minted`), the format TeX Live 2025 reads."""
+    cache = root / "_minted"
+    return cache.is_dir() and any(cache.glob("*.minted"))
+
+
+_LIVE_REF_RE = re.compile(
+    r"\\(?:input|include|subfile|includegraphics\*?)(?:\[[^\]]*\])*\{([^}]+)\}"
+    r"|\\begin\{overpic\}(?:\[[^\]]*\])?\{([^}]+)\}"
+)
+
+
+def _norm_ref(ref: str) -> str:
+    return ref.strip().strip('"')
+
+
+_BUILD_OUTPUT_EXTS = {".aux", ".toc", ".lof", ".lot", ".bbl", ".ind", ".gls", ".nls", ".out"}
+_TEXLIVE_INPUTS = {"glyphtounicode", "epsf"}
+
+
+def _kpsewhich(*args: str, cwd: str) -> str:
+    kpsewhich = shutil.which("kpsewhich")
+    if kpsewhich is None:
+        return ""
+    try:
+        out = subprocess.run([kpsewhich, *args], capture_output=True, text=True, timeout=30, cwd=cwd)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip()
+
+
+def _texlive_provided(refs: list[str]) -> set[str]:
+    """Subset of `refs` that TeX Live itself ships; the user's own texmf trees and cwd don't count.
+
+    One kpsewhich call for all refs: per-ref calls cost seconds on projects with many missing files.
+    """
+    provided = {r for r in refs if r in _TEXLIVE_INPUTS or r.startswith("example-image")}
+    pending = [r for r in refs if r not in provided]
+    if not pending:
+        return provided
+    with tempfile.TemporaryDirectory() as empty:
+        dist = _kpsewhich("-var-value", "TEXMFDIST", cwd=empty)
+        if not dist:
+            return provided
+        dist_root = Path(dist).resolve()
+        names = [n for r in pending for n in (r, r + ".tex")]
+        hits = {
+            Path(h).name
+            for h in _kpsewhich(*names, cwd=empty).splitlines()
+            if Path(h).resolve().is_relative_to(dist_root)
+        }
+    return provided | {r for r in pending if Path(r).name in hits or Path(r).name + ".tex" in hits}
+
+
+def _report_missing_targets(
+    missing_inputs: list[str], missing_images: set[str], all_sources: list[str], issues: Issues
+) -> None:
+    """Warn for \\input / \\includegraphics targets absent from the project, skipping generated and TeX Live files."""
+    if not missing_inputs and not missing_images:
+        return
+    combined = _VERBATIM_ENVS.sub("", re.sub(r"(?<!\\)%[^\n]*", "", "\n".join(all_sources)))
+    generated = set(_FILECONTENTS_RE.findall(combined))
+    externalized = "\\tikzexternalize" in combined
+    live_refs = {_norm_ref(m.group(1) or m.group(2)) for m in _LIVE_REF_RE.finditer(combined)}
+
+    def candidate(ref: str) -> bool:
+        return (
+            Path(ref).suffix.lower() not in _BUILD_OUTPUT_EXTS
+            and ref not in generated
+            and ref + ".tex" not in generated
+            and ref in live_refs
+        )
+
+    inputs = [r for r in dict.fromkeys(map(_norm_ref, missing_inputs)) if candidate(r)]
+    images = [] if externalized else [r for r in sorted({_norm_ref(r) for r in missing_images}) if candidate(r)]
+    provided = _texlive_provided(inputs + images)
+    for ref in inputs:
+        if ref not in provided:
+            issues.warn(
+                f"\\input/\\include/\\subfile target not found: {ref} — unless TeX Live provides it, "
+                "arXiv's build stops with 'File not found'"
+            )
+    for ref in images:
+        if ref not in provided:
+            issues.warn(
+                f"\\includegraphics target not found: {ref} — unless TeX Live provides it, "
+                "arXiv's build stops with 'File not found'"
+            )
 
 
 def _check_compliance(
@@ -85,6 +200,8 @@ def _check_compliance(
     issues: Issues,
     used_bib_files: set[str] | None = None,
     kept_files: set[Path] | None = None,
+    glossary_types: dict[str, str] | None = None,
+    aux_sources: list[str] | None = None,
 ) -> None:
     """Compliance checks against arXiv requirements. Records [warn] and [error]."""
     combined = "\n".join(all_sources)
@@ -135,7 +252,7 @@ def _check_compliance(
                             "to avoid duplicate bibliography commands"
                         )
 
-    # Shell-escape packages (arXiv compiles without --shell-escape, so these fail).
+    # Shell-escape packages; minted alone can build from a shipped v3 cache.
     # Iterate the comma-separated \usepackage argument so 'pst-pdf' isn't matched
     # as a substring of 'auto-pst-pdf'.
     flagged_shell: set[str] = set()
@@ -144,6 +261,13 @@ def _check_compliance(
             name = raw.strip()
             if name in _SHELL_ESCAPE_PKGS and name not in flagged_shell:
                 flagged_shell.add(name)
+                if name == "minted" and _has_minted_cache(root):
+                    issues.warn(
+                        "\\usepackage{minted} with a shipped _minted cache — arXiv compiles "
+                        "without shell-escape, so every listing must already be in the cache; "
+                        "build it with TeX Live 2025 (minted v3) and select TeX Live 2025 on arXiv"
+                    )
+                    continue
                 issues.error(
                     f"\\usepackage{{{name}}} requires shell-escape — arXiv "
                     "compiles without it; this submission will fail to build"
@@ -164,22 +288,45 @@ def _check_compliance(
             "convert figure inclusions to \\includegraphics from graphicx"
         )
 
-    # fontspec / unicode-math require XeLaTeX or LuaLaTeX; arXiv defaults to pdfLaTeX.
-    # XeLaTeX is available via a 00README directive (compiler: xelatex);
-    # without that directive the build will fail. With the directive present,
-    # the error is suppressed — the user has explicitly opted into XeLaTeX.
+    # The submission form may still default to pdfLaTeX; only a 00README opt-in is verifiable here.
     xelatex_opted_in = _has_xelatex_mode(root)
     for pkg in ("fontspec", "unicode-math"):
         if re.search(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*\b" + pkg + r"\b[^}]*\}", combined_nc):
             if xelatex_opted_in:
                 continue
             issues.error(
-                f"\\usepackage{{{pkg}}} requires XeLaTeX or LuaLaTeX — "
-                "arXiv defaults to pdfLaTeX; ship a 00README with "
-                "'compiler: xelatex' (or legacy 00README.XXX with "
-                "'nohypertex,xelatex') to opt into XeLaTeX, otherwise "
-                "this submission will fail to build"
+                f"\\usepackage{{{pkg}}} requires XeLaTeX — pdfLaTeX will fail; add a 00README.json "
+                'containing {"process": {"compiler": "xelatex"}} or select xelatex when submitting '
+                "(arXiv does not support LuaLaTeX)"
             )
+
+    if _readme_requests_lualatex(root):
+        issues.error(
+            "00README requests lualatex — arXiv supports only tex, pdftex, latex, pdflatex and "
+            "xelatex, and fails any other compiler; switch to xelatex"
+        )
+    for yaml_name in ("00README.yaml", "00README.yml"):
+        if (root / yaml_name).is_file():
+            issues.warn(
+                f"{yaml_name} is not a format arXiv documents and is not read as a processor choice — "
+                'use 00README.json (e.g. {"process": {"compiler": "xelatex"}}) or the legacy 00README.XXX'
+            )
+    pdfoutput_values = {
+        m.group(1)
+        for m in _PDFOUTPUT_SET_RE.finditer(combined_nc)
+        if not _IFNUM_TAIL_RE.search(combined_nc[max(0, m.start() - 40) : m.start()])
+    }
+    latex_mode = _has_latex_dvips_mode(root)
+    if pdfoutput_values and (xelatex_opted_in or latex_mode):
+        issues.warn(
+            "\\pdfoutput is set but 00README selects xelatex or latex — xelatex has no \\pdfoutput "
+            "and latex+dvips needs DVI output; remove the \\pdfoutput line"
+        )
+    elif "0" in pdfoutput_values:
+        issues.warn(
+            "\\pdfoutput=0 makes pdflatex write DVI instead of PDF — remove it, or select latex "
+            'with a 00README.json ({"process": {"compiler": "latex"}}) if you need dvips'
+        )
 
     # xr / xr-hyper break because file paths/locations differ on arXiv's servers.
     # Longer alternative listed first so the captured group prefers xr-hyper over xr.
@@ -195,48 +342,22 @@ def _check_compliance(
     if main_tex.parent != root:
         rel = main_tex.relative_to(root)
         issues.warn(
-            f"main tex '{rel}' is not at the submission root — "
-            "arXiv compiles from root and will not find it; move it up "
-            "or repackage from inside the directory that contains it"
+            f"main tex '{rel}' is not at the submission root — arXiv compiles from the root, "
+            "so \\input, \\includegraphics and bibliography paths resolve from there, "
+            f"not from {rel.parent.as_posix()}/"
         )
 
-    # arXiv does not run makeindex / glossary processors — pre-built files must ship.
-    # Without them, the printed section silently disappears.
-    if re.search(r"\\printindex\b", combined_nc) and not any(root.glob("*.ind")):
-        issues.warn(
-            "\\printindex used but no .ind file at root — arXiv does not run "
-            "makeindex; build locally and re-run latex2arxiv (the .ind will be "
-            "included automatically)"
-        )
-    if re.search(r"\\printglossar(?:y|ies)\b", combined_nc) and not any(root.glob("*.gls")):
-        issues.warn(
-            "\\printglossary used but no .gls file at root — arXiv does not run "
-            "the glossaries processor; build locally and re-run latex2arxiv (the "
-            ".gls will be included automatically)"
-        )
-    if re.search(r"\\printnomenclature\b", combined_nc) and not any(root.glob("*.nls")):
-        issues.warn(
-            "\\printnomenclature used but no .nls file at root — arXiv does not "
-            "run makeindex for nomencl; build locally and re-run latex2arxiv (the "
-            ".nls will be included automatically)"
-        )
+    # arXiv runs no glossary processor and expects authors to ship a pre-built
+    # .ind (its makeindex support is off by default). Without these files the
+    # printed section silently disappears.
+    _check_index_files(all_sources, combined_nc, root, main_stem, glossary_types, aux_sources, issues)
 
-    # biblatex: arXiv can run Biber natively (since late 2025), but a shipped
-    # .bbl must match arXiv's bbl format or AutoTeX hard-errors ("bbl version
-    # mismatch"). No .bbl at all is a soft risk (version drift between the
-    # author's biber and arXiv's).
+    # A shipped .bbl must match arXiv's bbl format or the build hard-errors
+    # ("bbl version mismatch"). Without one, arXiv runs Biber on the .bib.
     is_biblatex = uses_biblatex([combined_nc])
+    bbl = root / f"{main_stem}.bbl"
     if is_biblatex:
-        bbl = root / f"{main_stem}.bbl"
-        if not bbl.exists():
-            issues.warn(
-                f"biblatex detected but no {main_stem}.bbl shipped — "
-                "arXiv can run Biber natively, but version mismatches between "
-                "your TeX Live and arXiv's (currently TL2025, bbl format "
-                f"{_ARXIV_BBL_FORMAT_CURRENT}) may break the bibliography; "
-                "consider shipping the .bbl as a fallback"
-            )
-        else:
+        if bbl.exists():
             try:
                 bbl_content = bbl.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -272,21 +393,51 @@ def _check_compliance(
                 '("Patching \\MakeUppercase failed"); remove it from the upload'
             )
 
-    # Non-biblatex BibTeX: if \bibliography{foo} is used but neither foo.bib nor
-    # main.bbl is shipped, arXiv will block the submission.
-    if used_bib_files is not None and kept_files is not None:
-        if not is_biblatex and used_bib_files:
-            bbl = root / f"{main_stem}.bbl"
-            has_bbl = bbl.exists()
-            if not has_bbl:
-                kept_names = {p.name for p in kept_files}
-                missing = sorted(b for b in used_bib_files if b not in kept_names)
-                if missing:
-                    issues.error(
-                        f"\\bibliography references {', '.join(missing)} but "
-                        f"{'it is' if len(missing) == 1 else 'they are'} not in the output "
-                        f"and no {main_stem}.bbl is shipped — arXiv will block this submission"
-                    )
+    # arXiv blocks a submission when a needed .bib and the .bbl are both absent.
+    # Its docs don't cover a .bib written by filecontents during the build, so
+    # that case stays a warning.
+    if kept_files is not None and not bbl.exists():
+        kept_names = {p.name for p in kept_files}
+        generated = {Path(name.strip()).name for name in _FILECONTENTS_RE.findall(combined_nc)}
+        missing = sorted(
+            b for b in used_bib_files or () if b not in kept_names and b not in generated and "\\" not in b
+        )
+        for name in sorted(set(used_bib_files or ()) & generated - kept_names):
+            issues.warn(
+                f"{name} is generated by filecontents and no {main_stem}.bbl is shipped — "
+                "arXiv may block a submission without the .bib; ship it as a separate file"
+            )
+        for opts, arg in dict.fromkeys(find_bib_resources(all_sources, main_stem)):
+            name = Path(arg).name
+            datatype = re.search(r"datatype\s*=\s*\{?\s*(\w+)", opts)
+            datatype = datatype.group(1).lower() if datatype else "bibtex"
+            if "://" in arg:
+                issues.warn(
+                    f"\\addbibresource downloads {arg} during the build and no {main_stem}.bbl is shipped — "
+                    "arXiv's build may have no network access; ship the file or the .bbl"
+                )
+            elif name in kept_names and (
+                datatype not in _BIBER_DATATYPES
+                or (datatype == "bibtex" and Path(name).suffix.lower() in _NON_BIBTEX_SUFFIXES)
+            ):
+                issues.error(
+                    f"{name} is not BibTeX data and no {main_stem}.bbl is shipped — "
+                    "Biber reads only BibTeX and biblatexml, so its entries will be missing; "
+                    "convert it to .bib or ship the .bbl"
+                )
+            elif name in missing and name + ".bib" in kept_names:
+                missing.remove(name)
+                issues.error(
+                    f"\\addbibresource{{{arg}}} needs the full file name — Biber does not add .bib; "
+                    f"use \\addbibresource{{{arg}.bib}}"
+                )
+        if missing:
+            command = "\\addbibresource" if is_biblatex else "\\bibliography"
+            issues.error(
+                f"{command} references {', '.join(missing)} but "
+                f"{'it is' if len(missing) == 1 else 'they are'} not in the output "
+                f"and no {main_stem}.bbl is shipped — arXiv will block this submission"
+            )
 
     # TikZ externalization needs shell-escape to (re)build figures; arXiv won't run it.
     # If the project ships pre-built ``*-figure*.pdf`` files at any depth, the
@@ -320,6 +471,111 @@ def _check_compliance(
             f"{path.relative_to(root)} — arXiv does not perform on-the-fly eps→pdf conversion; "
             "convert .eps figures to .pdf yourself and update \\includegraphics paths"
         )
+
+
+# \\print... command -> the glossary type whose file it reads (glossaries only;
+# acro has its own \\printacronyms that needs no file).
+_GLOSSARY_PRINT_CMDS = {
+    "printacronyms": "acronym",
+    "printsymbols": "symbols",
+    "printnumbers": "numbers",
+    "printabbreviations": "abbreviations",
+}
+_PRINTGLOSSARY_RE = re.compile(r"\\printglossary\b\s*")
+_GLOSSARY_TYPE_OPT_RE = re.compile(r"\btype\s*=\s*\{?\s*(\\?[^,}\]\s]+)")
+
+
+def _optional_arg(s: str, start: int) -> str:
+    """The [...] argument starting at s[start], brace-aware; '' if there is none."""
+    if not s.startswith("[", start):
+        return ""
+    depth = 0
+    for i in range(start + 1, len(s)):
+        c = s[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        elif c == "]" and depth == 0:
+            return s[start + 1 : i]
+    return ""
+
+
+def _check_index_files(
+    all_sources: list[str],
+    combined_nc: str,
+    root: Path,
+    main_stem: str,
+    glossary_types: dict[str, str] | None,
+    aux_sources: list[str] | None,
+    issues: Issues,
+) -> None:
+    """Warn when a printed index, glossary or nomenclature has no pre-built file at the root."""
+    if glossary_types is None:
+        glossary_types = find_glossary_types(all_sources, aux_sources)
+    defined = find_defined_glossary_types(all_sources, aux_sources)
+
+    # Extension of each file the document reads -> the command that reads it.
+    required: dict[str, str] = {}
+    if re.search(r"\\printindex\b", combined_nc):
+        required.setdefault("ind", "printindex")
+    if re.search(r"\\printnomenclature\b", combined_nc):
+        required.setdefault("nls", "printnomenclature")
+    printed: dict[str, str] = {}
+    for m in _PRINTGLOSSARY_RE.finditer(combined_nc):
+        t = _GLOSSARY_TYPE_OPT_RE.search(_optional_arg(combined_nc, m.end()))
+        gtype = t.group(1) if t else "main"
+        if gtype.startswith("\\"):
+            # \acronymtype names the acronym list when the acronym option made one;
+            # with glossaries-extra's abbreviations option it (and \glsxtrabbrvtype)
+            # names the abbreviations list. Anything else falls back to main.
+            if gtype == "\\acronymtype" and "acronym" in defined:
+                gtype = "acronym"
+            elif gtype in ("\\acronymtype", "\\glsxtrabbrvtype") and "abbreviations" in defined:
+                gtype = "abbreviations"
+            else:
+                gtype = "main"
+        printed.setdefault(gtype, "printglossary")
+    if re.search(r"\\printglossaries\b", combined_nc):
+        for gtype in sorted(defined or {"main"}):
+            printed.setdefault(gtype, "printglossaries")
+    if defined:
+        for cmd, gtype in _GLOSSARY_PRINT_CMDS.items():
+            if re.search(rf"\\{cmd}\b", combined_nc):
+                printed.setdefault(gtype, cmd)
+    for gtype, cmd in printed.items():
+        if gtype in glossary_types:
+            required.setdefault(glossary_types[gtype], cmd)
+    # bib2gls: \\GlsXtrLoadResources reads <stem>.glstex (then <stem>-1.glstex, ...).
+    if re.search(r"\\GlsXtrLoadResources\b", combined_nc):
+        required.setdefault("glstex", "GlsXtrLoadResources")
+
+    for ext, cmd in required.items():
+        name = f"{main_stem}.{ext}"
+        if (root / name).exists() or (ext != "glstex" and any(root.glob(f"*.{ext}"))):
+            continue
+        # A local build may have left it in a subdirectory (latexmk's aux dir);
+        # LaTeX reads it from the root, and latex2arxiv does not move files.
+        copies = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.name == name and p.is_file())
+        if copies:
+            issues.warn(
+                f"{name} is only in {', '.join(copies)} — LaTeX reads it from the submission root, "
+                "so arXiv will not find it; copy it there and re-run latex2arxiv"
+            )
+        elif ext == "glstex":
+            issues.warn(
+                f"\\GlsXtrLoadResources used but no {name} at root — arXiv does not run bib2gls; build "
+                "locally and re-run latex2arxiv (the .glstex files will be included automatically)"
+            )
+        else:
+            tool = {
+                "ind": "expects a pre-built index",
+                "nls": "does not run makeindex for nomencl",
+            }.get(ext, "does not run the glossaries processor")
+            issues.warn(
+                f"\\{cmd} used but no .{ext} file at root — arXiv {tool}; build locally "
+                f"and re-run latex2arxiv (the .{ext} will be included automatically)"
+            )
 
 
 def _check_archive_layout(root: Path, issues: Issues) -> None:
@@ -410,6 +666,17 @@ def _check_files(root: Path, kept_files: set[Path], issues: Issues) -> None:
                     )
 
         name = path.name
+
+        # arXiv's upload removes zero-length files ("Removed file 'x' [file is
+        # empty]"), so anything that inputs or loads one fails to build.
+        if path.stat().st_size == 0:
+            issues.warn(
+                f"empty file: {rel.as_posix()} — arXiv removes empty files at upload, so "
+                "anything that inputs or loads it will fail; add content or drop the reference"
+            )
+
+        if path.suffix.lower() == ".tex" and is_ancillary(rel.as_posix()):
+            issues.warn(f"{rel.as_posix()} is a .tex file in anc/ — arXiv says TeX files do not belong in anc/")
 
         # Spaces in filenames cause problems with \input{} resolution.
         if " " in name:

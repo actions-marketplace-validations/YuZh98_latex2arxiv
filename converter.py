@@ -8,6 +8,7 @@ Usage:
 
 import io
 import json
+import os
 import re
 import sys
 import argparse
@@ -20,11 +21,15 @@ from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
 from pipeline.types import ConvertContext, Issues, ConverterError
 from pipeline.deps import (
+    is_ancillary,
+    is_minted_cache,
     find_included_tex,
     find_used_images,
     find_used_bib_files,
     find_used_style_files,
     find_cited_keys,
+    find_glossary_types,
+    is_glstex,
     uses_biblatex,
 )
 from pipeline.config import load_config
@@ -35,6 +40,7 @@ from pipeline.guide import extract_metadata, count_stats, format_summary, format
 from pipeline.preflight import (
     SIZE_WARN_MB,  # noqa: F401  re-exported so `converter.SIZE_WARN_MB` keeps working
     _check_archive_layout,
+    _report_missing_targets,
     _check_compliance,
     _check_files,
     _check_output_size,
@@ -157,7 +163,8 @@ def convert(
 
         all_tex_files = {main_tex}
         main_source = main_tex.read_text(encoding="utf-8", errors="replace")
-        all_tex_files |= find_included_tex(main_source, main_tex.parent, root, {main_tex})
+        missing_inputs: list[str] = []
+        all_tex_files |= find_included_tex(main_source, main_tex.parent, root, {main_tex}, missing=missing_inputs)
 
         # 2b. Optional flatten: inline every \input/\include/\subfile into
         # main.tex, then drop the fragment files from the kept-files set so
@@ -192,8 +199,10 @@ def convert(
                     "characters in the output"
                 )
 
-        used_image_paths, used_image_refs = find_used_images(all_sources, tex_dirs, root)
-        used_bib_files = find_used_bib_files(all_sources)
+        missing_images: set[str] = set()
+        used_image_paths, used_image_refs = find_used_images(all_sources, tex_dirs, root, missing=missing_images)
+        _report_missing_targets(missing_inputs, missing_images, all_sources, issues)
+        used_bib_files = find_used_bib_files(all_sources, main_tex.stem)
         used_style_files = find_used_style_files(all_sources)
         cited_keys = find_cited_keys(all_sources)
         is_biblatex = uses_biblatex(all_sources)
@@ -203,14 +212,27 @@ def convert(
         whitelist |= used_image_paths
         # Add .bib files — prefer root-level over subdirectory duplicates.
         for bib_name in used_bib_files:
-            candidates = [p for p in root.rglob(bib_name) if p.name == bib_name]
+            candidates = [p for p in root.rglob(bib_name) if p.name == bib_name and p.is_file()]
+            if not candidates and not bib_name.endswith(".bib"):
+                candidates = [p for p in root.rglob(bib_name + ".bib") if p.name == bib_name + ".bib" and p.is_file()]
             if not candidates:
                 continue
             # Prefer the one closest to root (fewest path components).
             best = min(candidates, key=lambda p: len(p.relative_to(root).parts))
             whitelist.add(best.resolve())
-        # Add used support files (.cls, .sty) and always-keep types (.bst, .ind, .gls, .nls, .bbl)
+        # Add used support files (.cls, .sty), always-keep types (.bst, .ind, .gls, .nls, .bbl)
+        # and the glossary files an indexing tool built for this document
         main_stem = main_tex.stem
+        uses_minted = "minted.sty" in used_style_files
+        # Glossary files are read back as \jobname.<ext>; the main .aux, wherever a
+        # local build left it, records every glossary type that was defined.
+        main_aux = [
+            p.read_text(encoding="utf-8", errors="replace")
+            for p in root.rglob("*.aux")
+            if p.name == f"{main_stem}.aux" and p.is_file()
+        ]
+        glossary_types = find_glossary_types(all_sources, main_aux)
+        glossary_files = {f"{main_stem}.{ext}" for ext in glossary_types.values()}
         for path in root.rglob("*"):
             if not path.is_file():
                 continue
@@ -226,6 +248,10 @@ def convert(
             elif ext == ".bbl" and path.stem == main_stem and at_root:
                 whitelist.add(path.resolve())
             elif ext in {".ind", ".gls", ".nls"} and at_root:
+                whitelist.add(path.resolve())
+            elif at_root and (path.name in glossary_files or is_glstex(path.name, main_stem)):
+                whitelist.add(path.resolve())
+            elif is_ancillary(rel) or (uses_minted and is_minted_cache(rel)):
                 whitelist.add(path.resolve())
             elif at_root and (path.name == "00README" or path.name.startswith("00README.")):
                 # arXiv reads 00README / 00README.XXX at root for processor hints,
@@ -272,6 +298,8 @@ def convert(
             issues=issues,
             used_bib_files=used_bib_files,
             kept_files=kept_files,
+            glossary_types=glossary_types,
+            aux_sources=main_aux,
         )
         _check_files(root, kept_files, issues)
         _check_oversized_images(kept_files, issues)
@@ -319,7 +347,7 @@ def convert(
 
         # Advisory: custom style/class files
         for path in kept_files:
-            if path.suffix.lower() in {".cls", ".sty"}:
+            if path.suffix.lower() in {".cls", ".sty"} and path.name != "biblatex.sty":
                 issues.warn(
                     f"custom style file kept: {path.relative_to(root)} — "
                     "arXiv may suggest removing this; ignore that warning, "
@@ -447,6 +475,45 @@ def _emit_json(issues: Issues) -> None:
     sys.stdout.write("\n")
 
 
+def _check_output_location(raw: str) -> None:
+    """Reject an output path whose directory is missing, before any input work."""
+    out = Path(raw)
+    if out.is_dir():
+        return
+    missing = out if raw.endswith(("/", os.sep)) else out.parent
+    if not missing.is_dir():
+        raise ConverterError(f"output directory {missing} does not exist")
+
+
+def _default_output(inp_raw: str, inp: Path) -> Path:
+    if _is_git_url(inp_raw):
+        name_part = inp_raw.rstrip("/").rsplit("/", 1)[-1]
+        if ":" in name_part:
+            name_part = name_part.rsplit(":", 1)[-1].rsplit("/", 1)[-1]
+        repo_name = name_part.removesuffix(".git")
+        return Path(f"{repo_name}_arxiv.zip")
+    if Path(inp_raw).is_dir():
+        return Path(f"{Path(os.path.abspath(inp_raw)).name}_arxiv.zip")
+    if inp.suffix.lower() == ".zip":
+        return inp.with_stem(inp.stem + "_arxiv")
+    return inp.with_name(inp.name + "_arxiv.zip")
+
+
+def _resolve_output(raw: str | None, inp_raw: str, inp: Path) -> Path:
+    """Pick the output zip path and refuse one that would overwrite the input."""
+    if not raw:
+        return _default_output(inp_raw, inp)
+    out = Path(raw)
+    if out.is_dir():
+        out = out / _default_output(inp_raw, inp).name
+    elif out.suffix.lower() != ".zip":
+        out = out.with_name(out.name + ".zip")
+        print(f"  [note] output path has no .zip extension; writing to {out}")
+    if out.exists() and inp.exists() and os.path.samefile(out, inp):
+        raise ConverterError(f"output {out} would overwrite the input; choose a different output path")
+    return out
+
+
 def _do_convert(args: argparse.Namespace, cleanup_tmp: list[str]) -> Issues:
     """Run the demo or the regular conversion path. Returns the Issues object
     populated by convert(). Raises ConverterError on fatal failures."""
@@ -483,19 +550,10 @@ def _do_convert(args: argparse.Namespace, cleanup_tmp: list[str]) -> Issues:
             )
 
     inp_raw = args.input
-    inp = _resolve_input(inp_raw, cleanup_tmp)
     if args.output:
-        out = Path(args.output)
-    elif _is_git_url(inp_raw):
-        name_part = inp_raw.rstrip("/").rsplit("/", 1)[-1]
-        if ":" in name_part:
-            name_part = name_part.rsplit(":", 1)[-1].rsplit("/", 1)[-1]
-        repo_name = name_part.removesuffix(".git")
-        out = Path(f"{repo_name}_arxiv.zip")
-    elif Path(inp_raw).is_dir():
-        out = Path(f"{Path(inp_raw).name}_arxiv.zip")
-    else:
-        out = inp.with_stem(inp.stem + "_arxiv")
+        _check_output_location(args.output)
+    inp = _resolve_input(inp_raw, cleanup_tmp)
+    out = _resolve_output(args.output, inp_raw, inp)
     config_path = Path(args.config) if args.config else None
     print(f"Converting {inp_raw} → {out}\n")
     return convert(
@@ -515,7 +573,9 @@ def main():
     parser = argparse.ArgumentParser(description="Convert LaTeX zip to arXiv-ready zip")
     parser.add_argument("--version", action="version", version=f"latex2arxiv {_get_version()}")
     parser.add_argument("input", nargs="?", help="Input .zip file, directory, or git URL")
-    parser.add_argument("output", nargs="?", help="Output .zip file (default: input_arxiv.zip)")
+    parser.add_argument(
+        "output", nargs="?", help="Output .zip file (default: input_arxiv.zip); .zip is appended if missing"
+    )
     parser.add_argument("--main", help="Filename of the main .tex file (e.g. JASA_main.tex)")
     parser.add_argument("--compile", action="store_true", help="Compile output with pdflatex and open PDF")
     parser.add_argument(

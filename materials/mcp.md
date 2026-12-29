@@ -66,9 +66,19 @@ Add to `~/.codeium/windsurf/mcp_config.json`:
 
 ## Usage with Zed
 
-Install the `latex2arxiv` extension from Zed's Extensions panel. The extension launches `latex2arxiv-mcp` automatically — no JSON config needed.
+Add to Zed's `settings.json` (command palette: `zed: open settings file`):
 
-> Requires `latex2arxiv-mcp` on PATH (`pip install "latex2arxiv[mcp]"`).
+```json
+{
+  "context_servers": {
+    "latex2arxiv": {
+      "command": "latex2arxiv-mcp",
+      "args": [],
+      "env": {}
+    }
+  }
+}
+```
 
 
 ## Available Tools
@@ -165,8 +175,8 @@ Both tools resolve the `path` argument relative to a sandboxed root. The root is
 > {
 >   "success": false,
 >   "errors": ["\\usepackage{minted} requires shell-escape — arXiv compiles without it"],
->   "warnings": ["biblatex detected but no main.bbl shipped"]
+>   "warnings": ["\\today used in \\date — arXiv may rebuild the PDF and the date will change"]
 > }
 > ```
 >
-> **Agent:** Your paper has 1 error blocking submission: `minted` requires `--shell-escape` which arXiv doesn't run. You'll need to replace `minted` with `listings` or `verbatim`. Also, consider shipping a `.bbl` file as a fallback for biblatex.
+> **Agent:** Your paper has 1 error blocking submission: `minted` requires `--shell-escape` which arXiv doesn't run. Ship the `_minted` cache from a TeX Live 2025 build, or replace `minted` with `listings`. Also, `\today` in `\date` may change if arXiv rebuilds the PDF.

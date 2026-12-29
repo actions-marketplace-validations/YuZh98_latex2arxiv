@@ -6,8 +6,69 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · SemVer.
 
 ## [Unreleased]
 
+### Changed
+- `\printindex` warning says arXiv expects a pre-built `.ind` rather than that it never runs makeindex
+- `\pdfoutput=1` is no longer injected and an existing `\pdfoutput=N` is left as written; the injection broke xelatex and latex+dvips builds, and arXiv selects the processor at submission
+- `00README.yaml` and a lualatex `00README` no longer count as a XeLaTeX opt-in
+- `\usepackage{minted}` with a shipped minted v3 `_minted` cache warns instead of erroring; arXiv documents this recipe for TeX Live 2025
+- fontspec / unicode-math error recommends `00README.json` or selecting xelatex at submission
+
+### Added
+- Warn when the file a printed glossary, index or nomenclature needs is only in a subdirectory such as latexmk's `aux/`; LaTeX reads it from the root
+- Warn when `\printacronyms`, `\printsymbols`, `\printnumbers`, `\printabbreviations` (with glossaries loaded), `\printglossary[type=…]` or `\GlsXtrLoadResources` has no matching pre-built file; `\printglossaries` checks every glossary the document defines
+- Warn on empty files in the output; arXiv removes them at upload
+- Warn when an `\input`, `\include`, `\subfile` or `\includegraphics` target is missing from the project
+- `[error]` when `00README` requests lualatex, which arXiv does not support
+- Warn on `00README.yaml`, on `\pdfoutput` with a xelatex or latex `00README`, on `\pdfoutput=0`, and on `.tex` files in `anc/`
+- Upload guide says which processor and TeX Live version to pick
+
 ### Fixed
-- MCP server no longer fails to start against the `mcp` 2.x SDK; the `latex2arxiv[mcp]` extra now installs a 1.x release
+- Glossary files for acronyms (`.acr`), symbols (`.sls`), abbreviations (`.gls-abr`), bib2gls (`.glstex`) and custom glossary types are kept; they were pruned, so those glossaries vanished on arXiv
+- A `.tex` file holding only comments is cleaned to a lone `%` instead of an empty file that arXiv would remove
+- A comment directly after text (`\newcommand{\x}{%`) leaves its `%` in place, so stripping it no longer adds a space where the line break was
+- Root `anc/` (ancillary files) is kept, minus hidden files and build junk, and `--resize` skips it; `_minted` caches are kept when minted is used
+- Quoted `\includegraphics{"name with spaces"}` resolves, so the image is kept
+- `\includegraphics*` images are kept; they were pruned as unreferenced
+- `\includegraphics` paths must match letter case, as on arXiv; a case mismatch that resolved on macOS or Windows now gets the missing-target warning
+- `\input` paths resolve from the archive root first, where arXiv compiles, so root-relative inputs of a main file in a subdirectory are kept
+- Main-file-in-subdirectory warning no longer claims arXiv cannot find the file
+
+## [1.3.3] - 2026-11-03
+
+### Changed
+- `\addbibresource` with neither the `.bib` nor a `.bbl` is now an `[error]`, matching `\bibliography`; arXiv blocks these submissions
+- A `.bib` written by `filecontents` with no `.bbl` warns instead of erroring
+- biblatex with a `.bib` and no `.bbl` no longer warns; arXiv runs the configured backend
+
+### Fixed
+- Bundled `biblatex.sty` no longer gets a contradictory "custom style file kept" advisory
+- `\addbibresource` data files such as `.ris` are kept in the output, and an `[error]` reports that Biber cannot read them
+- `\addbibresource` without the `.bib` extension is an `[error]`; Biber does not add it
+- `\jobname` in `\addbibresource` and `\bibliography` resolves to the main file, so its `.bib` is kept
+- Remote `\addbibresource` URLs warn when no `.bbl` is shipped
+
+## [browser-extension 0.1.12] - 2026-11-02
+
+### Changed
+- Bundle the v1.3.2 `latex2arxiv` wheel, bringing the biblatex pre-flight checks and pipeline fixes from v1.3.0 through v1.3.2 to the extension
+
+## [1.3.2] - 2026-11-02
+
+### Changed
+- Zed MCP setup is a `context_servers` entry in Zed's `settings.json`; the editor extension it previously documented was never published
+
+### Removed
+- Zed editor extension source
+
+### Fixed
+- `latex2arxiv[mcp]` pins the `mcp` SDK to 1.x, so a fresh install no longer resolves to the unsupported 2.x and fail at startup
+- Output path without a `.zip` extension gets `.zip` appended instead of producing an extensionless archive
+- Output path naming an existing directory writes the default-named zip inside it
+- Output path that resolves to the input file is refused instead of overwriting the input
+- Missing output directory and non-zip input file report a clean error instead of a traceback
+- Input `paper` falls back to `paper.zip` when no file or directory of that name exists
+- `latex2arxiv .` names the output after the directory instead of `_arxiv.zip`
+- Default output for an extensionless zip input gets a `.zip` suffix
 - Used `.sty`/`.cls` files in subdirectories are kept instead of pruned
 - Bib entries lacking both DOI and title now get private fields stripped
 - `\citestyle{...}` no longer produces a false undefined-citation warning
